@@ -16,6 +16,12 @@
       <light pos="0 0 2" dir="0 0 -1" directional="true"/>
       <body name="base_link">
         <geom name="floor" pos="0 0 0" size="0 0 .25" type="plane" material="matplane" condim="3" group="1"/>
+        <site name="default_site" pos="0 0 0" size="0.01"/>
       </body>
     </worldbody>
+
+    <sensor>
+      <accelerometer name="Default_accelerometer" site="default_site"/>
+      <gyro name="Default_gyro" site="default_site"/>
+    </sensor>
 </mujoco>

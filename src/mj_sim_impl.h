@@ -167,6 +167,12 @@ struct MjRobot
   /** Next torque desired by mc_rtc */
   std::vector<double> mj_next_ctrl_jointTorque;
 
+  /** Default friction parameters for joints (from robot config or JointValSet defaults) */
+  mc_mujoco::JointValSet default_friction;
+  /** Per-joint friction parameter overrides keyed by unprefixed joint name */
+  std::unordered_map<std::string, mc_mujoco::JointValSet> joint_friction;
+  /** MuJoCo simulation timestep used by the friction model */
+  double sim_dt = 0.001;
   /** Friction model in joints */
   std::vector<mc_mujoco::JointValSet> frictionSet;
 
@@ -195,6 +201,9 @@ struct MjRobot
 
   /** Load PD gains from a file */
   bool loadGain(const std::string & path_to_pd, const std::vector<std::string> & joints);
+
+  /** Load per-robot default and per-joint friction parameters from configuration */
+  void loadFrictionParams(const mc_rtc::Configuration & cfg);
 
   /** From a name returns the prefixed name in MuJoCo */
   inline std::string prefixed(const std::string & name) const noexcept

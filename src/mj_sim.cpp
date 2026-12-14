@@ -119,6 +119,55 @@ bool MjRobot::loadGain(const std::string & path_to_pd, const std::vector<std::st
   return true;
 }
 
+namespace
+{
+
+void parseFrictionEntry(const mc_rtc::Configuration & cfg, mc_mujoco::JointValSet & params)
+{
+  cfg("K", params.Kf);
+  cfg("Kf", params.Kf);
+  cfg("B", params.Bf);
+  cfg("Bf", params.Bf);
+  cfg("F_S", params.Ts);
+  cfg("Ts", params.Ts);
+  cfg("F_C", params.Tc);
+  cfg("Tc", params.Tc);
+  cfg("v_S", params.wbrk);
+  cfg("wbrk", params.wbrk);
+  cfg("D", params.Tv);
+  cfg("Tv", params.Tv);
+  cfg("LUTstep", params.LUTstep);
+  cfg("lambArg_th", params.lambArg_th);
+}
+
+} // namespace
+
+void MjRobot::loadFrictionParams(const mc_rtc::Configuration & cfg)
+{
+  default_friction = mc_mujoco::JointValSet{};
+  joint_friction.clear();
+  if(cfg.empty())
+  {
+    return;
+  }
+  if(cfg.has("friction"))
+  {
+    parseFrictionEntry(cfg("friction"), default_friction);
+  }
+  if(cfg.has("joint_friction"))
+  {
+    auto jf = cfg("joint_friction");
+    for(const auto & jn : jf.keys())
+    {
+      mc_mujoco::JointValSet jp = default_friction;
+      parseFrictionEntry(jf(jn), jp);
+      joint_friction[jn] = jp;
+    }
+  }
+  mc_rtc::log::info("[mc_mujoco] Loaded friction parameters for {} (default + {} per-joint overrides)", name,
+                    joint_friction.size());
+}
+
 MjSimImpl::MjSimImpl(const MjConfiguration & config)
 : controller(std::make_unique<mc_control::MCGlobalController>(config.mc_config)), config(config)
 {
@@ -145,6 +194,8 @@ MjSimImpl::MjSimImpl(const MjConfiguration & config)
   std::map<std::string, std::string> mcObjects;
   /** Map between name and pdgains file path of objects specified in mc-rtc config **/
   std::map<std::string, std::string> pdGainsFiles;
+  /** Map between robot name and friction configuration loaded from the robot module's mc_mujoco YAML **/
+  std::map<std::string, mc_rtc::Configuration> frictionConfigs;
 
   // load all robots named in mujoco config
   auto mc_mujoco_cfg_path = fmt::format("{}/mc_mujoco.yaml", USER_FOLDER);
@@ -244,6 +295,46 @@ MjSimImpl::MjSimImpl(const MjConfiguration & config)
         }
 
         pdGainsFiles[r.name()] = pdGainsPath;
+
+        auto extractFrictionCfg = [&](const mc_rtc::Configuration & section) -> mc_rtc::Configuration
+        {
+          if(section.has("frictionParamsPath"))
+          {
+            std::string fpath = section("frictionParamsPath", std::string(""));
+            if(!fpath.empty())
+            {
+              if(!fs::exists(fpath))
+              {
+                mc_rtc::log::error_and_throw<std::runtime_error>(
+                    "[mc_mujoco] Friction params file for {} cannot be found at {}", r.name(), fpath);
+              }
+              return mc_rtc::Configuration(fpath);
+            }
+          }
+          if(section.has("friction") || section.has("joint_friction"))
+          {
+            return section;
+          }
+          return {};
+        };
+
+        mc_rtc::Configuration fcfg;
+        if(!main_robot_name.empty() && robot_cfg.find(main_robot_name))
+        {
+          fcfg = extractFrictionCfg(robot_cfg(main_robot_name));
+        }
+        if(fcfg.empty() && robot_cfg.find(r.name().c_str()))
+        {
+          fcfg = extractFrictionCfg(robot_cfg(r.name().c_str()));
+        }
+        if(fcfg.empty())
+        {
+          fcfg = extractFrictionCfg(robot_cfg);
+        }
+        if(!fcfg.empty())
+        {
+          frictionConfigs[r.name()] = fcfg;
+        }
       };
 
       if(!robot_cfg.has("xmlModelPath") && (!robot_cfg.has(r.name()) || robot_cfg.has(main_robot_name)))
@@ -292,6 +383,11 @@ MjSimImpl::MjSimImpl(const MjConfiguration & config)
                                                        pdGainsFiles[r.name]);
     }
     r.loadGain(pdGainsFiles[r.name], controller->robots().robot(r.name).module().ref_joint_order());
+    auto fcfg_it = frictionConfigs.find(r.name);
+    if(fcfg_it != frictionConfigs.end())
+    {
+      r.loadFrictionParams(fcfg_it->second);
+    }
   }
 
   if(config.with_visualization)
@@ -326,6 +422,7 @@ void MjObject::initialize(mjModel * model)
 
 void MjRobot::initialize(mjModel * model, const mc_rbdyn::Robot & robot)
 {
+  sim_dt = model->opt.timestep;
   mj_jnt_ids.resize(0);
   for(const auto & j : mj_jnt_names)
   {
@@ -502,8 +599,14 @@ void MjRobot::reset(const mc_rbdyn::Robot & robot)
 
   // reset friction values
   frictionSet.resize(mj_to_mbc.size());
-  for(int i = 0; i < frictionSet.size(); i++)
+  for(size_t i = 0; i < frictionSet.size(); i++)
   {
+    const std::string jn = (!prefix.empty() && mj_jnt_names[i].size() > prefix.size() + 1)
+                               ? mj_jnt_names[i].substr(prefix.size() + 1)
+                               : mj_jnt_names[i];
+    auto jf_it = joint_friction.find(jn);
+    frictionSet[i] = (jf_it != joint_friction.end()) ? jf_it->second : default_friction;
+    frictionSet[i].dt = sim_dt;
     frictionSet[i].w_ast = 0.0;
     frictionSet[i].T_ast = 0.0;
     frictionSet[i].e = 0.0;
@@ -942,8 +1045,8 @@ void MjRobot::sendControl(const mjModel & model,
       else
       {
         frictionSet[i].torqueForce = PD(rjo_id, q_ref, encoders[rjo_id], alpha_ref, alphas[rjo_id]);
-        frictionSet[i].velocity = alpha_ref;
-        frictionSet[i].value = q_ref;
+        frictionSet[i].velocity = alphas[rjo_id];
+        frictionSet[i].value = encoders[rjo_id];
 
         double orig_tau = frictionSet[i].torqueForce;
         mj_ctrl[i] = setFrictionForces(frictionSet[i]);

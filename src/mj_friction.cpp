@@ -5,31 +5,50 @@ torque in joints presenting high stiction by Rafael Cisneros */
 #include "LambertW/LambertW.h"
 
 #include "LookUpTable/LookUpTable.h"
+#include <cmath>
 #include <iostream>
 #include <memory>
 
 namespace mc_mujoco
 {
 
+void updateDerivedParams(JointValSet & set)
+{
+  set.Tsc = set.Ts - set.Tc;
+  set.Z = 1.0 / (set.Kf * set.dt + set.Bf);
+  set.den = 1.0 + set.Z * set.Tv;
+  set.min = set.Z * set.Ts;
+  if(set.Tsc > 0.0 && set.wbrk > 0.0)
+  {
+    set.max = set.Z * set.Tc - set.wbrk * set.den * std::log(-set.wbrk / set.Z * set.den / set.Tsc * set.lambArg_th);
+  }
+  else
+  {
+    set.max = set.min;
+  }
+}
+
 double setFrictionForces(JointValSet & set)
 {
+  double w = set.velocity;
 
-  double w = set.firstTime ? 0 : (set.value - set.p_prev) / set.dt;
-
-  if(set.firstTime) set.firstTime = !set.firstTime;
+  if(set.firstTime) set.firstTime = false;
 
   set.w_ast = w + set.Z * set.Kf * set.e;
   set.T_ast = set.w_ast / set.Z;
 
   double Tf;
+  const bool hasTable = set.dryFricTable && !set.dryFricTable->empty();
 
   if(set.T_ast > set.Ts)
   {
-    Tf = (*set.dryFricTable.get())(set.w_ast) + (set.Tc + set.Tv * set.w_ast) / set.den;
+    double dryTerm = hasTable ? (*set.dryFricTable.get())(set.w_ast) : 0.0;
+    Tf = dryTerm + (set.Tc + set.Tv * set.w_ast) / set.den;
   }
   else if(set.T_ast < -set.Ts)
   {
-    Tf = -(*set.dryFricTable.get())(-set.w_ast) + (-set.Tc + set.Tv * set.w_ast) / set.den;
+    double dryTerm = hasTable ? (*set.dryFricTable.get())(-set.w_ast) : 0.0;
+    Tf = -dryTerm + (-set.Tc + set.Tv * set.w_ast) / set.den;
   }
   else
   {
@@ -46,6 +65,14 @@ double setFrictionForces(JointValSet & set)
 
 void createTable(JointValSet & set)
 {
+  updateDerivedParams(set);
+
+  if(set.Tsc <= 0.0 || set.wbrk <= 0.0 || set.max < set.min)
+  {
+    set.dryFricTable = std::make_shared<utl::LookUpTable<double>>();
+    return;
+  }
+
   double Tsc = set.Tsc;
   double Tc = set.Tc;
   double Z = set.Z;

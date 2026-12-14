@@ -44,6 +44,8 @@ struct JointValSet
   std::shared_ptr<utl::LookUpTable<double>> dryFricTable;
 };
 
+void updateDerivedParams(JointValSet & set);
+
 double setFrictionForces(JointValSet & set);
 
 void createTable(JointValSet & set);
